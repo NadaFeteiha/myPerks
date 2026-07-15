@@ -1,7 +1,13 @@
 # MyPerks
 
-> AI-Powered Employee Benefits & HR Assistant  
+> AI-Powered Employee Benefits & HR Assistant
 > Stack: Next.js 16 · FastAPI · LangGraph · RAG · PostgreSQL + pgvector · OpenAI
+
+MyPerks answers two kinds of questions that most "AI assistant" projects lump together and shouldn't: **live questions** ("how many vacation days do I have left?") that only a database can answer, and **policy questions** ("what's our parental leave policy?") that only a document can answer. A LangGraph agent classifies each question and routes it to the right source — a live SQL query, a pgvector document search, or both in parallel — then a single LLM call writes the final answer grounded in whatever was actually retrieved. On the HR side, uploading a new benefits PDF each year triggers an AI extraction step, but nothing is ever written to an employee's real balance until an HR admin reviews and approves the extracted numbers by hand.
+
+📖 **Read the full writeup:**
+- [Building HR Agent: LangGraph + RAG — Part 1](https://medium.com/@nada.feteiha/building-an-hr-agent-langgraph-rag-07b563e9ed15) — the routing architecture, the six-node graph, and the RAG pipeline
+- [What Happens After the Question — Part 2](https://medium.com/@nada.feteiha/3c3d53c19cd3) — vacation proration, the human-approved extraction pipeline, and the free-tier deployment bugs
 
 ---
 
@@ -24,25 +30,61 @@ Employees ask questions in plain language and get instant, accurate answers grou
 
 ---
 
+## Screenshots
+
+| Employee chat + confirmation card | Employee dashboard |
+|---|---|
+| ![Chat assistant answering a policy question and showing a leave request confirmation card](docs/screenshots/chat-assistant.png) | ![Employee benefits dashboard with vacation balance and usage charts](docs/screenshots/employee-dashboard.png) |
+
+| HR document upload & status | HR extraction review |
+|---|---|
+| ![HR document list showing per-document extraction status badges](docs/screenshots/hr-documents.png) | ![HR extraction review screen with editable AI-extracted values](docs/screenshots/hr-extraction-review.png) |
+
+---
+
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│  Next.js 16 (App Router)        FastAPI (Python)                │
-│  ───────────────────────        ─────────────────               │
-│  Clerk auth                     LangGraph agent                 │
-│  Employee dashboard   ◄──────►  Router → RAG + DB nodes        │
-│  HR admin panel                 Synthesizer (LLM)               │
-│  Chat (SSE stream)              pgvector similarity search      │
-│  Upload (UploadThing)           Document extraction pipeline    │
-│                                 PostgreSQL (all data)           │
-└─────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    subgraph FE["Next.js 16 (App Router)"]
+        Auth[Clerk auth]
+        EmpDash[Employee dashboard]
+        HRPanel[HR admin panel]
+        Chat[Chat — SSE stream]
+        Upload[Upload — UploadThing]
+    end
+
+    subgraph BE["FastAPI (Python)"]
+        Agent[LangGraph agent<br/>router → rag/db/request/cancel → responder]
+        Search[pgvector similarity search]
+        Extract[Document extraction pipeline]
+    end
+
+    DB[(PostgreSQL<br/>employee data + document_chunks)]
+
+    FE <-->|REST + SSE| BE
+    Agent --> Search
+    Agent --> DB
+    Extract --> DB
+    Search --> DB
 ```
 
-**LangGraph agent — 2 LLM calls per turn:**
-1. Router node — classifies intent → `["rag", "db", "email"]`
-2. RAG + DB nodes run in parallel (pure vector math + SQL, no LLM)
-3. Synthesizer node — writes grounded answer from gathered context
+**LangGraph agent — the six-node graph:**
+
+```mermaid
+flowchart TD
+    R[router_node<br/>1 LLM call, classifies intent] -->|rag / email| RAG[rag_node<br/>pgvector search, no LLM]
+    R -->|db / email / request| DBN[db_node<br/>SQL query, no LLM]
+    R -->|request| REQ[request_node<br/>1 LLM call, structured extraction]
+    R -->|cancel_request| CAN[cancel_request_node<br/>regex match, no LLM]
+
+    RAG --> RESP[responder_node<br/>1 LLM call, final answer]
+    DBN --> RESP
+    REQ --> RESP
+    CAN --> RESP
+```
+
+Every turn costs exactly **one router call**. Most intents (`rag`, `db`, `email`, `cancel_request`) cost exactly one more — the responder — for a floor of **two LLM calls**. The `request` intent (submitting a leave/reimbursement request) costs a third: `request_node` runs its own structured-extraction call before the responder writes the acknowledgment. Everything else — vector search, SQL lookups, balance/date validation, cancellation matching — is plain code, not model inference. Full breakdown in [Part 1](https://medium.com/@nada.feteiha/building-an-hr-agent-langgraph-rag-07b563e9ed15).
 
 **Document extraction pipeline:**
 1. HR uploads PDF → chunked + embedded by OpenAI `text-embedding-3-small`
@@ -180,24 +222,15 @@ npm run dev
 
 ## HR document review flow
 
+```mermaid
+stateDiagram-v2
+    [*] --> pending: Upload PDF\ningest_pdf() chunks, embeds, stores in pgvector
+    pending --> extracting: HR clicks "Review"\nPOST /admin/documents/{id}/extract
+    extracting --> extracted: gpt-4o-mini returns\n{vacation_days, sick_days, pto_days, carryover_cap_days, notes}
+    extracting --> failed: parse error or exception
+    failed --> extracting: HR retries
+    extracted --> approved: HR edits values, clicks Approve\nPOST /admin/documents/{id}/extraction/approve
+    approved --> [*]: writes VacationBalance rows\nfor every employee in the department
 ```
-Upload PDF
-    │
-    ▼
-ingest_pdf()  ──  chunk text  ──  embed with text-embedding-3-small  ──  store in pgvector
-    │
-    ▼
-HR clicks "Review" on the document list
-    │
-    ▼
-POST /admin/documents/{id}/extract
-    ├── gpt-4o-mini reads chunks
-    └── returns { vacation_days, sick_days, pto_days, notes }
-    │
-    ▼
-HR edits values in the review form
-    │
-    ▼
-POST /admin/documents/{id}/extraction/approve
-    └── writes VacationBalance rows for every employee in the department
-```
+
+Nothing left of `approved` ever touches a real `VacationBalance` row — see [Part 2](https://medium.com/@nada.feteiha/3c3d53c19cd3) for the full extraction pipeline, the edge cases that surfaced post-ship, and the free-tier deployment bugs.
